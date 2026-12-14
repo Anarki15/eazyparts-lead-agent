@@ -106,7 +106,9 @@ def test_fixed_instructions_are_cacheable_and_identical():
     first, second = calls[0]["system"][0], calls[1]["system"][0]
     assert first == second and "cache_control" in first
     assert "Current time" not in first["text"] and "Thabo" not in first["text"]
-    assert "Thabo" in calls[0]["system"][1]["text"]
+    assert len(calls[0]["system"]) == 1  # nothing that changes per call may sit in the system prompt
+    first_user_text = calls[0]["messages"][-1]["content"][0]["text"]
+    assert "Thabo" in first_user_text and "Current time" in first_user_text
     last_block = calls[0]["messages"][-1]["content"][-1]
     assert last_block.get("cache_control") == {"type": "ephemeral"}
     # the stored history must not keep the cache marker
@@ -124,3 +126,43 @@ def test_history_is_capped_and_lead_facts_survive():
     assert len(trim_history(msgs)) <= MAX_HISTORY
     note = lead_note({"vehicle": "VW Polo 2018", "vin": "AAVZZZ6RZJU000001", "part": "left headlight", "photos": []})
     assert "VW Polo 2018" in note and "AAVZZZ6RZJU000001" in note and "photos" not in note
+
+
+def _strip_cache(msgs):
+    return [{**m, "content": [{k: v for k, v in b.items() if k != "cache_control"} for b in m["content"]]}
+            for m in msgs]
+
+
+def test_history_prefix_is_stable_between_turns():
+    """Turn 2 must start with exactly what turn 1 sent, so the prompt cache written by turn 1 is read back
+    (Dec 2026: the time sat in the system prompt, the prefix changed every call and nothing was ever read)."""
+    calls = []
+
+    class Spy(FakeClaude):
+        def __init__(self, script):
+            super().__init__(script)
+            self.messages = SimpleNamespace(create=lambda **kw: calls.append(kw) or
+                                            SimpleNamespace(content=self.script.pop(0), usage=None))
+
+    store = Store(Path(tempfile.mktemp(suffix=".db")))
+    a = Agent(client=Spy([[tb("Which car?")], [tb("Which year?")]]), catalogue=Catalogue("sample"), store=store,
+              tracker=Tracker(Path(tempfile.mktemp(suffix=".db"))))
+    a.handle("cw-9", "need a headlight", customer_name="Sipho")
+    a.handle("cw-9", "Polo")
+    assert calls[0]["system"] == calls[1]["system"]
+    sent1, sent2 = _strip_cache(calls[0]["messages"]), _strip_cache(calls[1]["messages"])
+    assert sent2[:len(sent1)] == sent1
+
+
+def test_trim_history_moves_in_steps():
+    """The trimmed window's first message only moves every TRIM_STEP messages, so the cache prefix survives."""
+    from app.agent import MAX_HISTORY, TRIM_STEP, trim_history
+    msgs = []
+    for i in range(40):
+        msgs += [{"role": "user", "content": [tb(f"q{i}")]}, {"role": "assistant", "content": [tb(f"a{i}")]}]
+    starts = []
+    for n in range(MAX_HISTORY + 1, MAX_HISTORY + 1 + 3 * TRIM_STEP):
+        out = trim_history(msgs[:n])
+        assert len(out) <= MAX_HISTORY and out[0]["role"] == "user"
+        starts.append(out[0]["content"][0]["text"])
+    assert len(set(starts)) <= 4  # a sliding window would give a new start on every turn

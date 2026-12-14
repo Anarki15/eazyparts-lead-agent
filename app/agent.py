@@ -22,6 +22,7 @@ MAX_TOOL_ROUNDS = 10
 # Messages of history sent to Claude on each call. Every call re-sends this, so it is the main cost driver
 # (Nov 2026: ~1,700 customer messages/day). Key facts survive trimming via the lead summary (lead_note).
 MAX_HISTORY = int(os.getenv("MAX_HISTORY", "16"))
+TRIM_STEP = int(os.getenv("TRIM_STEP", "6"))
 DB_PATH = Path(os.getenv("AGENT_DB", Path(__file__).resolve().parent.parent / "data" / "conversations.db"))
 PHOTO_DIR = DB_PATH.parent / "photos"
 IMAGE_TYPES = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif"}
@@ -368,7 +369,20 @@ class Agent:
             _safe(self.store.save, conv)
             return TurnResult(replies=[STOP_REPLY], opted_out=True)
 
-        content = []
+        # Things that change every turn (time, office hours, what we already know) go INTO this customer message,
+        # not into the system prompt. The system prompt and the stored history then stay byte-for-byte the same
+        # from call to call, so Anthropic's prompt cache can re-read them at 0.1x instead of re-writing at 1.25x.
+        # (Dec 2026: with the time in the system prompt, every call missed the cache: ~75% of the API bill was
+        # cache writes and almost nothing was read back.)
+        note = time_note()
+        if conv.customer_name:
+            note += f"\nCustomer name from the platform: {conv.customer_name}."
+        if conv.context:
+            note += f"\nAlready known about this lead (don't re-ask): {conv.context}"
+        lead = lead_note(conv.lead)
+        if lead:
+            note += f"\nCollected so far in this chat (older messages may be trimmed; don't re-ask): {lead}"
+        content = [{"type": "text", "text": f"[Context for this message, not from the customer]\n{note}"}]
         for url in image_urls or []:
             content.append({"type": "image", "source": {"type": "url", "url": url}})
         for im in images or []:
@@ -378,18 +392,8 @@ class Agent:
         conv.messages.append({"role": "user", "content": content})
 
         result = TurnResult(replies=[], opted_out=(said == "decline"))
-        # The fixed instructions come first and never change, so the prompt cache can reuse them across every
-        # customer. Anything that changes (time, customer name, known context) goes in a second block after them.
-        extra = time_note()
-        if conv.customer_name:
-            extra += f"\nCustomer name from the platform: {conv.customer_name}."
-        if conv.context:
-            extra += f"\nAlready known about this lead (don't re-ask): {conv.context}"
-        lead = lead_note(conv.lead)
-        if lead:
-            extra += f"\nCollected so far in this chat (older messages may be trimmed; don't re-ask): {lead}"
-        system = [{"type": "text", "text": SYSTEM_PROMPT, "cache_control": {"type": "ephemeral"}},
-                  {"type": "text", "text": extra}]
+        # Fixed instructions only: identical on every call (see the note on the customer message above).
+        system = [{"type": "text", "text": SYSTEM_PROMPT, "cache_control": {"type": "ephemeral"}}]
 
         for _ in range(MAX_TOOL_ROUNDS):
             resp = self.client.messages.create(
@@ -498,7 +502,11 @@ def trim_history(messages: list) -> list:
     """Keep the last MAX_HISTORY messages, cutting only at a real customer message (never mid tool call)."""
     if len(messages) <= MAX_HISTORY:
         return messages
-    start = len(messages) - MAX_HISTORY
+    # Cut in steps of TRIM_STEP, not one message at a time: a window that slides on every turn changes the start
+    # of the prompt every turn, and then the prompt cache can never be re-used. Stepped, the start stays the same
+    # for several turns. The window holds between MAX_HISTORY - TRIM_STEP and MAX_HISTORY messages.
+    over = len(messages) - MAX_HISTORY
+    start = -(-over // TRIM_STEP) * TRIM_STEP
     while start < len(messages):
         m = messages[start]
         if m["role"] == "user" and not any(c.get("type") == "tool_result" for c in m["content"]):
